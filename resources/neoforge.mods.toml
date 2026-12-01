@@ -1,0 +1,10 @@
+modLoader="javafml"
+loaderVersion="[1,)"
+license="MIT"
+
+[[mods]]
+modId="audioshim"
+version="1.1.0"
+displayName="Android Audio Shim"
+description="Enables Simple Voice Chat on Android (Zalith/Mojo/Pojav)."
+authors="GRED"

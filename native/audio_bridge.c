@@ -15,6 +15,8 @@ typedef void    AAudioStream;
 #define AAUDIO_OK               0
 #define AAUDIO_DIRECTION_INPUT  1
 #define AAUDIO_FORMAT_PCM_I16   1
+/* Tuned for VoIP: platform applies AEC + AGC + NS where the device supports it */
+#define AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION 7
 
 typedef aaudio_result_t (*fp_createBuilder)(AAudioStreamBuilder**);
 typedef void            (*fp_setDirection)(AAudioStreamBuilder*, aaudio_direction_t);
@@ -22,6 +24,7 @@ typedef void            (*fp_setSampleRate)(AAudioStreamBuilder*, int32_t);
 typedef void            (*fp_setChannelCount)(AAudioStreamBuilder*, int32_t);
 typedef void            (*fp_setFormat)(AAudioStreamBuilder*, aaudio_format_t);
 typedef void            (*fp_setBufferCapacity)(AAudioStreamBuilder*, int32_t);
+typedef void            (*fp_setInputPreset)(AAudioStreamBuilder*, int32_t);
 typedef aaudio_result_t (*fp_openStream)(AAudioStreamBuilder*, AAudioStream**);
 typedef aaudio_result_t (*fp_deleteBuilder)(AAudioStreamBuilder*);
 typedef aaudio_result_t (*fp_requestStart)(AAudioStream*);
@@ -38,6 +41,7 @@ static fp_setSampleRate     fn_setSampleRate;
 static fp_setChannelCount   fn_setChannelCount;
 static fp_setFormat         fn_setFormat;
 static fp_setBufferCapacity fn_setBufferCapacity;
+static fp_setInputPreset    fn_setInputPreset;   /* API 28+, may be NULL */
 static fp_openStream        fn_openStream;
 static fp_deleteBuilder     fn_deleteBuilder;
 static fp_requestStart      fn_requestStart;
@@ -55,6 +59,7 @@ static int load_aaudio() {
     fn_setChannelCount   = dlsym(g_alib, "AAudioStreamBuilder_setChannelCount");
     fn_setFormat         = dlsym(g_alib, "AAudioStreamBuilder_setFormat");
     fn_setBufferCapacity = dlsym(g_alib, "AAudioStreamBuilder_setBufferCapacityInFrames");
+    fn_setInputPreset    = dlsym(g_alib, "AAudioStreamBuilder_setInputPreset");
     fn_openStream        = dlsym(g_alib, "AAudioStreamBuilder_openStream");
     fn_deleteBuilder     = dlsym(g_alib, "AAudioStreamBuilder_delete");
     fn_requestStart      = dlsym(g_alib, "AAudioStream_requestStart");
@@ -64,9 +69,7 @@ static int load_aaudio() {
     return fn_createBuilder != NULL && fn_read != NULL;
 }
 
-JNIEXPORT jint JNICALL
-Java_de_maxhenkel_shim_NativeAudio_open(JNIEnv* e, jclass c, jint rate, jint frames) {
-    if (!load_aaudio()) return -100;
+static aaudio_result_t open_input(int rate, int frames, int voice_comm) {
     AAudioStreamBuilder* b = NULL;
     if (fn_createBuilder(&b) != AAUDIO_OK || !b) return -101;
     fn_setDirection(b, AAUDIO_DIRECTION_INPUT);
@@ -74,8 +77,19 @@ Java_de_maxhenkel_shim_NativeAudio_open(JNIEnv* e, jclass c, jint rate, jint fra
     fn_setChannelCount(b, 1);
     fn_setFormat(b, AAUDIO_FORMAT_PCM_I16);
     if (frames > 0) fn_setBufferCapacity(b, frames);
+    if (voice_comm && fn_setInputPreset)
+        fn_setInputPreset(b, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
     aaudio_result_t r = fn_openStream(b, &g_input);
     fn_deleteBuilder(b);
+    return r;
+}
+
+JNIEXPORT jint JNICALL
+Java_de_maxhenkel_shim_NativeAudio_open(JNIEnv* e, jclass c, jint rate, jint frames) {
+    if (!load_aaudio()) return -100;
+    /* Try echo-cancelling preset first; fall back to the default preset if the device rejects it. */
+    aaudio_result_t r = open_input(rate, frames, 1);
+    if (r != AAUDIO_OK) { g_input = NULL; r = open_input(rate, frames, 0); }
     return (jint)r;
 }
 

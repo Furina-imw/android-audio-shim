@@ -1,0 +1,24 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - name: Build libaudioshim.so (arm64, NDK) + jar
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          $CC -shared -fPIC -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+              -o libaudioshim.so native/audio_bridge.c -ldl -lOpenSLES
+          mkdir -p out/natives
+          javac --release 8 -d out src/de/maxhenkel/shim/*.java
+          cp -r META-INF out/
+          cp resources/neoforge.mods.toml out/META-INF/
+          cp resources/fabric.mod.json resources/mcmod.info out/
+          cp libaudioshim.so out/natives/
+          (cd out && jar cf ../audio-shim.jar .)
+      - uses: actions/upload-artifact@v4
+        with: { name: audio-shim, path: "audio-shim.jar\nlibaudioshim.so" }
