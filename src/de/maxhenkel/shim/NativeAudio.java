@@ -41,9 +41,10 @@ public class NativeAudio {
     public static boolean isAvailable() { return loaded; }
     public static String getLoadError() { return loadError; }
 
+    /** Returns a stream handle (>= 0) or a negative AAudio error code. */
     public static native int open(int sampleRate, int framesPerBuffer);
-    public static native int start();
-    public static native int stop();
-    public static native int close();
-    public static native int read(byte[] buf, int offset, int length);
+    public static native int start(int handle);
+    public static native int stop(int handle);
+    public static native int close(int handle);
+    public static native int read(int handle, byte[] buf, int offset, int length);
 }

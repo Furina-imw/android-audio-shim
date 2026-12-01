@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
 
@@ -33,7 +34,9 @@ typedef aaudio_result_t (*fp_closeStream)(AAudioStream*);
 typedef aaudio_result_t (*fp_read)(AAudioStream*, void*, int32_t, int64_t);
 
 static void*         g_alib  = NULL;
-static AAudioStream* g_input = NULL;
+#define MAX_INPUT_STREAMS 8
+static AAudioStream*   g_inputs[MAX_INPUT_STREAMS];
+static pthread_mutex_t g_in_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static fp_createBuilder     fn_createBuilder;
 static fp_setDirection      fn_setDirection;
@@ -69,7 +72,7 @@ static int load_aaudio() {
     return fn_createBuilder != NULL && fn_read != NULL;
 }
 
-static aaudio_result_t open_input(int rate, int frames, int voice_comm) {
+static aaudio_result_t open_input(int rate, int frames, int voice_comm, AAudioStream** out) {
     AAudioStreamBuilder* b = NULL;
     if (fn_createBuilder(&b) != AAUDIO_OK || !b) return -101;
     fn_setDirection(b, AAUDIO_DIRECTION_INPUT);
@@ -79,44 +82,68 @@ static aaudio_result_t open_input(int rate, int frames, int voice_comm) {
     if (frames > 0) fn_setBufferCapacity(b, frames);
     if (voice_comm && fn_setInputPreset)
         fn_setInputPreset(b, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
-    aaudio_result_t r = fn_openStream(b, &g_input);
+    aaudio_result_t r = fn_openStream(b, out);
     fn_deleteBuilder(b);
     return r;
 }
 
+static AAudioStream* get_input(jint h) {
+    if (h < 0 || h >= MAX_INPUT_STREAMS) return NULL;
+    return g_inputs[h];
+}
+
+/* Returns a handle >= 0 on success, or a negative AAudio error code.
+ * Every TargetDataLine gets its own stream: Simple Voice Chat opens a second
+ * mic for the mic test while the main mic thread is still reading, and two
+ * threads reading one AAudio stream aborts the process (SIGABRT). */
 JNIEXPORT jint JNICALL
 Java_de_maxhenkel_shim_NativeAudio_open(JNIEnv* e, jclass c, jint rate, jint frames) {
     if (!load_aaudio()) return -100;
+    pthread_mutex_lock(&g_in_lock);
+    int slot = -1;
+    for (int i = 0; i < MAX_INPUT_STREAMS; i++)
+        if (!g_inputs[i]) { slot = i; break; }
+    if (slot < 0) { pthread_mutex_unlock(&g_in_lock); return -102; }
+
+    AAudioStream* s = NULL;
     /* Try echo-cancelling preset first; fall back to the default preset if the device rejects it. */
-    aaudio_result_t r = open_input(rate, frames, 1);
-    if (r != AAUDIO_OK) { g_input = NULL; r = open_input(rate, frames, 0); }
-    return (jint)r;
+    aaudio_result_t r = open_input(rate, frames, 1, &s);
+    if (r != AAUDIO_OK) { s = NULL; r = open_input(rate, frames, 0, &s); }
+    if (r != AAUDIO_OK || !s) { pthread_mutex_unlock(&g_in_lock); return r != AAUDIO_OK ? (jint)r : -103; }
+    g_inputs[slot] = s;
+    pthread_mutex_unlock(&g_in_lock);
+    return slot;
 }
 
 JNIEXPORT jint JNICALL
-Java_de_maxhenkel_shim_NativeAudio_start(JNIEnv* e, jclass c) {
-    return g_input ? (jint)fn_requestStart(g_input) : -1;
+Java_de_maxhenkel_shim_NativeAudio_start(JNIEnv* e, jclass c, jint h) {
+    AAudioStream* s = get_input(h);
+    return s ? (jint)fn_requestStart(s) : -1;
 }
 
 JNIEXPORT jint JNICALL
-Java_de_maxhenkel_shim_NativeAudio_stop(JNIEnv* e, jclass c) {
-    return g_input ? (jint)fn_requestStop(g_input) : -1;
+Java_de_maxhenkel_shim_NativeAudio_stop(JNIEnv* e, jclass c, jint h) {
+    AAudioStream* s = get_input(h);
+    return s ? (jint)fn_requestStop(s) : -1;
 }
 
 JNIEXPORT jint JNICALL
-Java_de_maxhenkel_shim_NativeAudio_close(JNIEnv* e, jclass c) {
-    if (!g_input) return 0;
-    aaudio_result_t r = fn_closeStream(g_input);
-    g_input = NULL;
-    return (jint)r;
+Java_de_maxhenkel_shim_NativeAudio_close(JNIEnv* e, jclass c, jint h) {
+    pthread_mutex_lock(&g_in_lock);
+    AAudioStream* s = get_input(h);
+    if (s) g_inputs[h] = NULL;
+    pthread_mutex_unlock(&g_in_lock);
+    if (!s) return 0;
+    return (jint)fn_closeStream(s);
 }
 
 JNIEXPORT jint JNICALL
-Java_de_maxhenkel_shim_NativeAudio_read(JNIEnv* env, jclass c, jbyteArray buf, jint off, jint len) {
-    if (!g_input) return -1;
+Java_de_maxhenkel_shim_NativeAudio_read(JNIEnv* env, jclass c, jint h, jbyteArray buf, jint off, jint len) {
+    AAudioStream* s = get_input(h);
+    if (!s) return -1;
     jbyte* d = (*env)->GetByteArrayElements(env, buf, NULL);
     if (!d) return -2;
-    aaudio_result_t r = fn_read(g_input, d + off, len / 2, 1000000000LL);
+    aaudio_result_t r = fn_read(s, d + off, len / 2, 1000000000LL);
     (*env)->ReleaseByteArrayElements(env, buf, d, 0);
     return r < 0 ? (jint)r : (jint)(r * 2);
 }
