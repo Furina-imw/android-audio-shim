@@ -4,7 +4,7 @@ license="MIT"
 
 [[mods]]
 modId="audioshim"
-version="1.1.0"
+version="1.1.2"
 displayName="Android Audio Shim"
 description="Enables Simple Voice Chat on Android (Zalith/Mojo/Pojav)."
 authors="GRED"

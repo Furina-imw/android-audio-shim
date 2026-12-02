@@ -10,6 +10,7 @@ public class AndroidTargetDataLine implements TargetDataLine {
     private final AtomicBoolean open   = new AtomicBoolean(false);
     private final AtomicBoolean active = new AtomicBoolean(false);
     private long framesRead = 0;
+    private int handle = -1;
 
     public AndroidTargetDataLine(AudioFormat format) {
         this.format = format;
@@ -26,10 +27,11 @@ public class AndroidTargetDataLine implements TargetDataLine {
         bufferSizeBytes = (bufferSize > 0) ? bufferSize : rate * 2 / 5;
 
         int framesPerBuffer = bufferSizeBytes / 2;
-        int r = NativeAudio.open(rate, framesPerBuffer);
-        if (r != 0)
-            throw new LineUnavailableException("AAudio open failed: " + r
+        int h = NativeAudio.open(rate, framesPerBuffer);
+        if (h < 0)
+            throw new LineUnavailableException("AAudio open failed: " + h
                     + ". Check RECORD_AUDIO permission.");
+        handle = h;
 
         open.set(true);
         framesRead = 0;
@@ -41,7 +43,7 @@ public class AndroidTargetDataLine implements TargetDataLine {
     @Override
     public void start() {
         if (!open.get() || active.get()) return;
-        int r = NativeAudio.start();
+        int r = NativeAudio.start(handle);
         if (r != 0) throw new RuntimeException("AAudio start failed: " + r);
         active.set(true);
     }
@@ -49,7 +51,7 @@ public class AndroidTargetDataLine implements TargetDataLine {
     @Override
     public void stop() {
         if (!open.get() || !active.get()) return;
-        NativeAudio.stop();
+        NativeAudio.stop(handle);
         active.set(false);
     }
 
@@ -57,14 +59,15 @@ public class AndroidTargetDataLine implements TargetDataLine {
     public void close() {
         if (!open.get()) return;
         if (active.get()) stop();
-        NativeAudio.close();
+        NativeAudio.close(handle);
+        handle = -1;
         open.set(false);
     }
 
     @Override
     public int read(byte[] b, int off, int len) {
         if (!open.get() || !active.get()) return 0;
-        int n = NativeAudio.read(b, off, len);
+        int n = NativeAudio.read(handle, b, off, len);
         if (n > 0) framesRead += n / format.getFrameSize();
         return n < 0 ? 0 : n;
     }
