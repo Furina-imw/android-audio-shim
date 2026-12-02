@@ -35,7 +35,13 @@ typedef aaudio_result_t (*fp_read)(AAudioStream*, void*, int32_t, int64_t);
 
 static void*         g_alib  = NULL;
 #define MAX_INPUT_STREAMS 8
-static AAudioStream*   g_inputs[MAX_INPUT_STREAMS];
+typedef struct {
+    AAudioStream*   s;        /* NULL = slot free */
+    pthread_mutex_t m;        /* serialises read / start / stop / close on this stream */
+    int             running;
+} InStream;
+static InStream        g_in[MAX_INPUT_STREAMS];
+static int             g_in_init = 0;
 static pthread_mutex_t g_in_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static fp_createBuilder     fn_createBuilder;
@@ -87,22 +93,24 @@ static aaudio_result_t open_input(int rate, int frames, int voice_comm, AAudioSt
     return r;
 }
 
-static AAudioStream* get_input(jint h) {
+static InStream* get_in(jint h) {
     if (h < 0 || h >= MAX_INPUT_STREAMS) return NULL;
-    return g_inputs[h];
+    return &g_in[h];
 }
 
 /* Returns a handle >= 0 on success, or a negative AAudio error code.
- * Every TargetDataLine gets its own stream: Simple Voice Chat opens a second
- * mic for the mic test while the main mic thread is still reading, and two
- * threads reading one AAudio stream aborts the process (SIGABRT). */
+ * Every TargetDataLine gets its own stream. */
 JNIEXPORT jint JNICALL
 Java_de_maxhenkel_shim_NativeAudio_open(JNIEnv* e, jclass c, jint rate, jint frames) {
     if (!load_aaudio()) return -100;
     pthread_mutex_lock(&g_in_lock);
+    if (!g_in_init) {
+        for (int i = 0; i < MAX_INPUT_STREAMS; i++) pthread_mutex_init(&g_in[i].m, NULL);
+        g_in_init = 1;
+    }
     int slot = -1;
     for (int i = 0; i < MAX_INPUT_STREAMS; i++)
-        if (!g_inputs[i]) { slot = i; break; }
+        if (!g_in[i].s) { slot = i; break; }
     if (slot < 0) { pthread_mutex_unlock(&g_in_lock); return -102; }
 
     AAudioStream* s = NULL;
@@ -110,42 +118,76 @@ Java_de_maxhenkel_shim_NativeAudio_open(JNIEnv* e, jclass c, jint rate, jint fra
     aaudio_result_t r = open_input(rate, frames, 1, &s);
     if (r != AAUDIO_OK) { s = NULL; r = open_input(rate, frames, 0, &s); }
     if (r != AAUDIO_OK || !s) { pthread_mutex_unlock(&g_in_lock); return r != AAUDIO_OK ? (jint)r : -103; }
-    g_inputs[slot] = s;
+    pthread_mutex_lock(&g_in[slot].m);
+    g_in[slot].s = s;
+    g_in[slot].running = 0;
+    pthread_mutex_unlock(&g_in[slot].m);
     pthread_mutex_unlock(&g_in_lock);
     return slot;
 }
 
 JNIEXPORT jint JNICALL
 Java_de_maxhenkel_shim_NativeAudio_start(JNIEnv* e, jclass c, jint h) {
-    AAudioStream* s = get_input(h);
-    return s ? (jint)fn_requestStart(s) : -1;
+    InStream* st = get_in(h);
+    if (!st) return -1;
+    pthread_mutex_lock(&st->m);
+    jint r = -1;
+    if (st->s) { r = (jint)fn_requestStart(st->s); st->running = 1; }
+    pthread_mutex_unlock(&st->m);
+    return r;
 }
 
+/* Waits for a read in flight (reads use short timeouts) so that stop never overlaps a read:
+ * that overlap makes Android abort the process in ClientProxy::releaseBuffer. */
 JNIEXPORT jint JNICALL
 Java_de_maxhenkel_shim_NativeAudio_stop(JNIEnv* e, jclass c, jint h) {
-    AAudioStream* s = get_input(h);
-    return s ? (jint)fn_requestStop(s) : -1;
+    InStream* st = get_in(h);
+    if (!st) return -1;
+    pthread_mutex_lock(&st->m);
+    st->running = 0;
+    jint r = -1;
+    if (st->s) r = (jint)fn_requestStop(st->s);
+    pthread_mutex_unlock(&st->m);
+    return r;
 }
 
 JNIEXPORT jint JNICALL
 Java_de_maxhenkel_shim_NativeAudio_close(JNIEnv* e, jclass c, jint h) {
-    pthread_mutex_lock(&g_in_lock);
-    AAudioStream* s = get_input(h);
-    if (s) g_inputs[h] = NULL;
-    pthread_mutex_unlock(&g_in_lock);
-    if (!s) return 0;
-    return (jint)fn_closeStream(s);
+    InStream* st = get_in(h);
+    if (!st) return 0;
+    pthread_mutex_lock(&st->m);
+    st->running = 0;
+    AAudioStream* s = st->s;
+    jint r = 0;
+    if (s) { r = (jint)fn_closeStream(s); st->s = NULL; }
+    pthread_mutex_unlock(&st->m);
+    return r;
 }
 
+/* Blocks until `len` bytes were read, the stream is stopped/closed, or an error occurs.
+ * The AAudio read itself uses a short timeout and the stream lock is released between
+ * slices, so stop/close are never blocked for long. */
 JNIEXPORT jint JNICALL
 Java_de_maxhenkel_shim_NativeAudio_read(JNIEnv* env, jclass c, jint h, jbyteArray buf, jint off, jint len) {
-    AAudioStream* s = get_input(h);
-    if (!s) return -1;
-    jbyte* d = (*env)->GetByteArrayElements(env, buf, NULL);
-    if (!d) return -2;
-    aaudio_result_t r = fn_read(s, d + off, len / 2, 1000000000LL);
-    (*env)->ReleaseByteArrayElements(env, buf, d, 0);
-    return r < 0 ? (jint)r : (jint)(r * 2);
+    InStream* st = get_in(h);
+    if (!st) return -1;
+    if (len <= 0) return 0;
+    jbyte* tmp = (jbyte*)malloc((size_t)len);
+    if (!tmp) return -2;
+    int total = 0;
+    jint err = 0;
+    while (total + 1 < len) {
+        pthread_mutex_lock(&st->m);
+        if (!st->s || !st->running) { pthread_mutex_unlock(&st->m); break; }
+        aaudio_result_t r = fn_read(st->s, tmp + total, (len - total) / 2, 20000000LL);
+        pthread_mutex_unlock(&st->m);
+        if (r < 0) { err = (jint)r; break; }
+        total += (int)r * 2;
+    }
+    if (total > 0) (*env)->SetByteArrayRegion(env, buf, off, total, tmp);
+    free(tmp);
+    if (total == 0 && err) return err;
+    return total;
 }
 
 #define MAX_OUTPUT_STREAMS 16
