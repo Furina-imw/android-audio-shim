@@ -1,3 +1,6 @@
+NOTE: A branch updated this mod to version 26.3 and fixed several bugs that caused the game to crash with the help of Claude. 
+
+
 # Android Audio Shim
 
 Enables [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) to work on Android devices running MojoLauncher or PojavLauncher.
